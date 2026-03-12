@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Piggy Bank Jump!</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: radial-gradient(ellipse at center, #2d1b69 0%, #11001c 100%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      font-family: 'Arial Rounded MT Bold', 'Arial Black', Arial, sans-serif;
+      overflow: hidden;
+    }
+    #game {
+      border-radius: 24px;
+      box-shadow: 0 0 60px rgba(255, 220, 50, 0.4), 0 0 120px rgba(255, 100, 150, 0.2);
+      max-width: 100vw;
+      cursor: pointer;
+    }
+    .title {
+      color: #FFD700;
+      font-size: clamp(1.4em, 4vw, 2.4em);
+      text-shadow: 3px 3px 0 #E53935, 6px 6px 0 rgba(0,0,0,0.3);
+      margin-bottom: 12px;
+      letter-spacing: 2px;
+      text-align: center;
+    }
+    .hint {
+      color: #FFB6C1;
+      font-size: clamp(0.85em, 2vw, 1.1em);
+      margin-top: 10px;
+      text-align: center;
+      text-shadow: 1px 1px 3px rgba(0,0,0,0.6);
+    }
+  </style>
+</head>
+<body>
+  <div class="title">🐷 Piggy Bank Jump! 💰</div>
+  <canvas id="game" width="800" height="400"></canvas>
+  <p class="hint">SPACEBAR or TAP to jump! Collect coins to save up! 🌟</p>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 800, H = 400;
+const GROUND = 310; // y of top of grass (feet land here)
+
+// ── Audio ────────────────────────────────────────────────────────────────────
+let audioCtx = null;
+function ac() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  return audioCtx;
+}
+function beep(freq, type, dur, vol = 0.25, slide = null) {
+  try {
+    const a = ac(), o = a.createOscillator(), g = a.createGain();
+    o.connect(g); g.connect(a.destination);
+    o.type = type; o.frequency.value = freq;
+    if (slide) o.frequency.exponentialRampToValueAtTime(slide, a.currentTime + dur);
+    g.gain.setValueAtTime(vol, a.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+    o.start(); o.stop(a.currentTime + dur);
+  } catch(e) {}
+}
+function sndJump()  { beep(320,'sine',0.12,0.2,600); }
+function sndCoin()  { beep(880,'sine',0.08,0.3); setTimeout(()=>beep(1320,'sine',0.12,0.25),60); }
+function sndHit()   { beep(180,'square',0.35,0.4,80); }
+function sndOver()  { [440,330,220,165].forEach((f,i)=>setTimeout(()=>beep(f,'sawtooth',0.18,0.3),i*140)); }
+function sndStart() { [330,440,550,660].forEach((f,i)=>setTimeout(()=>beep(f,'sine',0.12,0.25),i*80)); }
+
+// ── State ────────────────────────────────────────────────────────────────────
+let state = 'start'; // 'start' | 'playing' | 'gameover'
+let score = 0, highScore = 0, gameSpeed = 3.2, frame = 0, spawnTimer = 0;
+let groundOffset = 0;
+
+const player = {
+  cx: 140,      // center-x (fixed)
+  y: GROUND,    // feet y
+  vy: 0,
+  jumps: 0,
+  maxJumps: 2,
+  invincible: 0,
+  lives: 3,
+  squish: 1,    // y scale (1 = normal)
+  animT: 0,     // walk cycle
+};
+const PLAYER_W = 54, PLAYER_H = 70; // hitbox size (drawn pig is 60×80ish)
+
+let coins = [], obstacles = [], particles = [], floaties = [];
+
+// Background clouds & stars
+const clouds = [
+  { x:150, y:55, w:100, spd:0.25 },
+  { x:420, y:35, w:130, spd:0.18 },
+  { x:660, y:70, w:90,  spd:0.32 },
+];
+const bgStars = Array.from({length:18}, ()=>({
+  x: Math.random()*W, y: Math.random()*120,
+  r: Math.random()*2.5+0.5,
+  blink: Math.random()*100,
+}));
+
+// ── Draw helpers ─────────────────────────────────────────────────────────────
+function sky() {
+  const g = ctx.createLinearGradient(0,0,0,GROUND);
+  g.addColorStop(0,'#5BC8F5');
+  g.addColorStop(0.55,'#A8E6FF');
+  g.addColorStop(1,'#D0F5FF');
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,GROUND);
+}
+
+function drawStars() {
+  bgStars.forEach(s => {
+    const b = 0.6 + 0.4*Math.sin((frame+s.blink)*0.05);
+    ctx.globalAlpha = b;
+    ctx.fillStyle = '#FFF9C4';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI*2); ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+}
+
+function drawCloud(x, y, w) {
+  ctx.fillStyle = 'rgba(255,255,255,0.88)';
+  const h = w * 0.5;
+  [[0,0,w*0.38,h*0.55],[-.22,0.2,w*0.26,h*0.42],[.22,0.1,w*0.3,h*0.48]].forEach(([dx,dy,rx,ry])=>{
+    ctx.beginPath();
+    ctx.ellipse(x+dx*w, y+dy*h, rx, ry, 0, 0, Math.PI*2);
+    ctx.fill();
+  });
+}
+
+function ground() {
+  // Dirt fill
+  const dg = ctx.createLinearGradient(0,GROUND,0,H);
+  dg.addColorStop(0,'#795548'); dg.addColorStop(1,'#4E342E');
+  ctx.fillStyle = dg; ctx.fillRect(0,GROUND,W,H-GROUND);
+
+  // Grass strip
+  const gg = ctx.createLinearGradient(0,GROUND-8,0,GROUND+18);
+  gg.addColorStop(0,'#66BB6A'); gg.addColorStop(1,'#388E3C');
+  ctx.fillStyle = gg; ctx.fillRect(0,GROUND-8,W,26);
+
+  // Grass tufts (scrolling)
+  ctx.fillStyle = '#81C784';
+  for (let i=0; i<22; i++) {
+    const x = ((i*48 - groundOffset*0.8) % (W+48) + W+48) % (W+48) - 48;
+    ctx.beginPath();
+    ctx.moveTo(x, GROUND-4); ctx.quadraticCurveTo(x+6,GROUND-16,x+12,GROUND-4);
+    ctx.fill();
+  }
+
+  // Ground dots / pebbles
+  ctx.fillStyle = '#8D6E63';
+  for (let i=0; i<12; i++) {
+    const x = ((i*75 - groundOffset*0.5) % (W+75) + W+75) % (W+75) - 75;
+    ctx.beginPath(); ctx.ellipse(x+20,GROUND+15,4,3,0,0,Math.PI*2); ctx.fill();
+  }
+}
+
+// ── Piggy Bank Drawing ────────────────────────────────────────────────────────
+// cx, fy = center-x, feet-y
+function drawPig(cx, fy, squish, inv) {
+  ctx.save();
+  ctx.translate(cx, fy);
+
+  if (inv > 0 && Math.floor(inv/6)%2===0) ctx.globalAlpha = 0.35;
+
+  const sy = squish;
+  ctx.scale(1, sy);
+
+  const pink='#FF8FAB', dpink='#F06292', lpink='#FFE4E9', npink='#F48FB1';
+
+  // ── Shadow ──
+  ctx.fillStyle = 'rgba(0,0,0,0.18)';
+  ctx.beginPath(); ctx.ellipse(0, -2, 26, 6, 0, 0, Math.PI*2); ctx.fill();
+
+  // ── Legs ──
+  ctx.fillStyle = pink;
+  [[-17,-3],[17,-3]].forEach(([lx])=>{
+    ctx.beginPath(); ctx.roundRect(lx-7,-20,14,20,6); ctx.fill();
+    ctx.fillStyle='#F06292';
+    ctx.beginPath(); ctx.ellipse(lx, -1, 8,5,0,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle = pink;
+  });
+
+  // ── Body ──
+  ctx.fillStyle = pink;
+  ctx.beginPath(); ctx.ellipse(0,-40,30,28,0,0,Math.PI*2); ctx.fill();
+
+  // body highlight
+  ctx.fillStyle = lpink;
+  ctx.beginPath(); ctx.ellipse(-7,-47,14,10,-0.4,0,Math.PI*2); ctx.fill();
+
+  // ── Tail ──
+  ctx.strokeStyle = dpink; ctx.lineWidth=4; ctx.lineCap='round';
+  ctx.beginPath();
+  ctx.moveTo(29,-38);
+  ctx.bezierCurveTo(44,-43,44,-28,34,-31);
+  ctx.bezierCurveTo(26,-33,29,-38,36,-40);
+  ctx.stroke();
+
+  // ── Ear ──
+  [[-22,-62],[22,-62]].forEach(([ex,ey],i)=>{
+    ctx.fillStyle = pink;
+    ctx.beginPath(); ctx.ellipse(ex,ey,11,13,i===0?-0.3:0.3,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle = lpink;
+    ctx.beginPath(); ctx.ellipse(ex,ey,6,7,i===0?-0.3:0.3,0,Math.PI*2); ctx.fill();
+  });
+
+  // ── Head ──
+  ctx.fillStyle = pink;
+  ctx.beginPath(); ctx.ellipse(0,-58,24,22,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle = lpink;
+  ctx.beginPath(); ctx.ellipse(-5,-63,12,9,-0.3,0,Math.PI*2); ctx.fill();
+
+  // ── Coin slot ──
+  ctx.fillStyle = dpink;
+  ctx.beginPath(); ctx.roundRect(-13,-84,26,9,5); ctx.fill();
+  ctx.fillStyle = '#333';
+  ctx.fillRect(-9,-82,18,4);
+
+  // ── Snout ──
+  ctx.fillStyle = npink;
+  ctx.beginPath(); ctx.ellipse(0,-48,14,10,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#444';
+  [-4.5,4.5].forEach(nx=>{
+    ctx.beginPath(); ctx.ellipse(nx,-48,3.5,2.5,0,0,Math.PI*2); ctx.fill();
+  });
+
+  // ── Eyes ──
+  ctx.fillStyle = '#222';
+  [-10,10].forEach(ex=>{
+    ctx.beginPath(); ctx.ellipse(ex,-62,4.5,5.5,0,0,Math.PI*2); ctx.fill();
+  });
+  ctx.fillStyle='white';
+  [-11.5,8.5].forEach(ex=>{
+    ctx.beginPath(); ctx.ellipse(ex,-64,2,2.5,0,0,Math.PI*2); ctx.fill();
+  });
+
+  // ── Mouth (happy smile) ──
+  ctx.strokeStyle = '#C2185B'; ctx.lineWidth=2.5;
+  ctx.beginPath();
+  ctx.arc(0,-45,5,0.2,Math.PI-0.2);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+// ── Coin Drawing ──────────────────────────────────────────────────────────────
+function drawCoin(x, y, t) {
+  const r = 19;
+  const spin = Math.abs(Math.cos(t * 0.06));
+  ctx.save(); ctx.translate(x, y); ctx.scale(spin, 1);
+
+  // shadow
+  ctx.fillStyle='rgba(0,0,0,0.18)';
+  ctx.beginPath(); ctx.ellipse(0,r+3,r*spin*0.7,4,0,0,Math.PI*2); ctx.fill();
+
+  // rim
+  ctx.fillStyle='#F57F17';
+  ctx.beginPath(); ctx.arc(0,0,r,0,Math.PI*2); ctx.fill();
+  // face
+  ctx.fillStyle='#FFD600';
+  ctx.beginPath(); ctx.arc(0,0,r-3,0,Math.PI*2); ctx.fill();
+  // shine
+  ctx.fillStyle='#FFF176';
+  ctx.beginPath(); ctx.ellipse(-5,-5,6,4,-0.6,0,Math.PI*2); ctx.fill();
+
+  if (spin > 0.25) {
+    ctx.fillStyle='#E65100';
+    ctx.font='bold 15px Arial'; ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText('$',0,1);
+  }
+  ctx.restore();
+}
+
+// ── Obstacle Drawing ──────────────────────────────────────────────────────────
+function drawObstacle(o) {
+  ctx.save(); ctx.translate(o.x, o.y);
+
+  if (o.type === 'bag') {
+    const w=48, h=58;
+    // shadow
+    ctx.fillStyle='rgba(0,0,0,0.2)';
+    ctx.beginPath(); ctx.ellipse(w/2,h+4,w*0.35,5,0,0,Math.PI*2); ctx.fill();
+    // bag body
+    const g=ctx.createLinearGradient(0,0,w,0);
+    g.addColorStop(0,'#E53935'); g.addColorStop(0.5,'#EF5350'); g.addColorStop(1,'#C62828');
+    ctx.fillStyle=g;
+    ctx.beginPath(); ctx.roundRect(2,14,w-4,h-14,[0,0,10,10]); ctx.fill();
+    // handle
+    ctx.strokeStyle='#B71C1C'; ctx.lineWidth=4.5; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(10,14); ctx.bezierCurveTo(10,-8,38,-8,38,14); ctx.stroke();
+    // shine stripe
+    ctx.fillStyle='rgba(255,255,255,0.18)'; ctx.fillRect(6,20,8,h-30);
+    // text
+    ctx.fillStyle='#FFD700'; ctx.font='bold 10px Arial'; ctx.textAlign='center';
+    ctx.fillText('SALE!', w/2, h/2+8);
+    ctx.fillStyle='#FFD700'; ctx.font='14px Arial';
+    ctx.fillText('★', w/2-12, 42); ctx.fillText('★', w/2+8, 54);
+
+  } else if (o.type === 'ice') {
+    const w=44, h=52;
+    ctx.fillStyle='rgba(0,0,0,0.15)';
+    ctx.beginPath(); ctx.ellipse(w/2,h+4,w*0.35,5,0,0,Math.PI*2); ctx.fill();
+    const g=ctx.createLinearGradient(0,0,0,h);
+    g.addColorStop(0,'#7986CB'); g.addColorStop(1,'#3949AB');
+    ctx.fillStyle=g;
+    ctx.beginPath(); ctx.moveTo(w/2,0); ctx.lineTo(w,h); ctx.lineTo(0,h); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,0.25)';
+    ctx.beginPath(); ctx.moveTo(w/2,5); ctx.lineTo(w*0.7,h*0.5); ctx.lineTo(w*0.35,h*0.5); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#E8EAF6'; ctx.font='22px Arial'; ctx.textAlign='center';
+    ctx.fillText('🧊', w/2, h*0.72);
+
+  } else { // 'rock'
+    const w=46, h=42;
+    ctx.fillStyle='rgba(0,0,0,0.2)';
+    ctx.beginPath(); ctx.ellipse(w/2,h+4,w*0.4,5,0,0,Math.PI*2); ctx.fill();
+    const g=ctx.createLinearGradient(0,0,0,h);
+    g.addColorStop(0,'#78909C'); g.addColorStop(1,'#37474F');
+    ctx.fillStyle=g;
+    ctx.beginPath();
+    ctx.moveTo(10,h); ctx.lineTo(0,h*0.55); ctx.lineTo(8,h*0.15);
+    ctx.lineTo(w*0.5,0); ctx.lineTo(w-5,h*0.2); ctx.lineTo(w,h*0.6); ctx.lineTo(w-8,h);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#B0BEC5';
+    ctx.beginPath(); ctx.moveTo(12,h*0.3); ctx.lineTo(22,h*0.1); ctx.lineTo(30,h*0.25); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+
+// ── Particles ─────────────────────────────────────────────────────────────────
+const COLORS = ['#FFD700','#FF6B6B','#4DD0E1','#AED581','#CE93D8','#FFB74D','#80CBC4','#F48FB1'];
+
+function burst(x, y, count=14) {
+  for (let i=0; i<count; i++) {
+    const ang = (Math.PI*2*i/count) + Math.random()*0.4;
+    const spd = 2.5 + Math.random()*4;
+    particles.push({
+      x, y,
+      vx: Math.cos(ang)*spd,
+      vy: Math.sin(ang)*spd - 2.5,
+      r: 5+Math.random()*9,
+      col: COLORS[Math.floor(Math.random()*COLORS.length)],
+      alpha: 1,
+    });
+  }
+}
+
+function floatText(x, y, txt, col='#FFD700') {
+  floaties.push({ x, y, txt, col, alpha:1, vy:-2 });
+}
+
+// ── HUD ───────────────────────────────────────────────────────────────────────
+function drawHUD() {
+  // coin badge
+  ctx.save();
+  ctx.fillStyle='rgba(0,0,0,0.35)';
+  ctx.beginPath(); ctx.roundRect(10,10,165,46,14); ctx.fill();
+  ctx.font='bold 26px Arial'; ctx.textAlign='left'; ctx.textBaseline='middle';
+  ctx.fillStyle='#FFD700';
+  ctx.fillText('💰 '+score, 20, 34);
+
+  // lives
+  ctx.fillStyle='rgba(0,0,0,0.35)';
+  ctx.beginPath(); ctx.roundRect(W-140,10,130,46,14); ctx.fill();
+  ctx.font='24px Arial'; ctx.textAlign='right'; ctx.textBaseline='middle';
+  let h='';
+  for (let i=0;i<3;i++) h += (i<player.lives)?'❤️':'🖤';
+  ctx.fillText(h, W-14, 34);
+  ctx.restore();
+}
+
+// ── Overlay screens ───────────────────────────────────────────────────────────
+function drawStart() {
+  ctx.fillStyle='rgba(20,5,60,0.72)'; ctx.fillRect(0,0,W,H);
+  ctx.save(); ctx.textAlign='center';
+
+  const bob = Math.sin(frame*0.05)*6;
+
+  // title shadow
+  ctx.font='bold 52px Arial'; ctx.fillStyle='#C62828';
+  ctx.fillText('🐷  PIGGY BANK JUMP!', W/2+4, 118+bob+4);
+  ctx.fillStyle='#FFD700';
+  ctx.fillText('🐷  PIGGY BANK JUMP!', W/2, 118+bob);
+
+  ctx.font='22px Arial'; ctx.fillStyle='#E1F5FE';
+  ctx.fillText('Collect coins 💰  Avoid obstacles!', W/2, 178);
+
+  // button pulse
+  const pulse = 1 + Math.sin(frame*0.1)*0.06;
+  ctx.save(); ctx.translate(W/2, 265); ctx.scale(pulse,pulse);
+  ctx.fillStyle='#FF5722';
+  ctx.beginPath(); ctx.roundRect(-140,-32,280,64,32); ctx.fill();
+  ctx.fillStyle='white'; ctx.font='bold 26px Arial';
+  ctx.fillText('PRESS SPACE or TAP!', 0,10);
+  ctx.restore();
+
+  ctx.font='17px Arial'; ctx.fillStyle='#B0E0FF';
+  ctx.fillText('Jump twice for double jump! 🌈', W/2, 342);
+
+  ctx.restore();
+}
+
+function drawGameOver() {
+  ctx.fillStyle='rgba(20,5,60,0.8)'; ctx.fillRect(0,0,W,H);
+  ctx.save(); ctx.textAlign='center';
+
+  const bob = Math.sin(frame*0.04)*5;
+  ctx.font='bold 50px Arial'; ctx.fillStyle='#FF5252';
+  ctx.fillText('Game Over! 😢', W/2, 120+bob);
+
+  ctx.font='28px Arial'; ctx.fillStyle='#FFD700';
+  ctx.fillText('Coins saved: 💰 '+score, W/2, 182);
+
+  if (score>0 && score>=highScore) {
+    ctx.fillStyle='#FF80AB'; ctx.font='bold 22px Arial';
+    ctx.fillText('🌟 NEW HIGH SCORE! 🌟', W/2, 225);
+  } else if (highScore>0) {
+    ctx.fillStyle='#B0E0FF'; ctx.font='20px Arial';
+    ctx.fillText('Best ever: 💰 '+highScore, W/2, 225);
+  }
+
+  const pulse = 1+Math.sin(frame*0.1)*0.06;
+  ctx.save(); ctx.translate(W/2,298); ctx.scale(pulse,pulse);
+  ctx.fillStyle='#4CAF50';
+  ctx.beginPath(); ctx.roundRect(-115,-30,230,60,30); ctx.fill();
+  ctx.fillStyle='white'; ctx.font='bold 26px Arial';
+  ctx.fillText('PLAY AGAIN! 🎮', 0, 10);
+  ctx.restore();
+
+  ctx.restore();
+}
+
+// ── Spawn ─────────────────────────────────────────────────────────────────────
+function spawn() {
+  const r = Math.random();
+  if (r < 0.55) {
+    // coin row (1–3 coins)
+    const count = 1+Math.floor(Math.random()*3);
+    const low = Math.random()>0.4;
+    const baseY = low ? GROUND-28 : GROUND-105;
+    for (let i=0;i<count;i++) {
+      coins.push({ x: W+30+i*44, y:baseY, t:frame+i*8, done:false });
+    }
+  }
+  if (r > 0.38) {
+    const types = ['bag','bag','ice','rock'];
+    obstacles.push({
+      x: W+30,
+      y: GROUND-(r>0.7?55:45),
+      type: types[Math.floor(Math.random()*types.length)],
+    });
+  }
+}
+
+// ── Input ─────────────────────────────────────────────────────────────────────
+function onJump() {
+  if (state==='start')    { startGame(); return; }
+  if (state==='gameover') { startGame(); return; }
+  if (player.jumps < player.maxJumps) {
+    player.vy = player.jumps===0 ? -14.5 : -12;
+    player.jumps++;
+    player.squish = 0.55;
+    sndJump();
+  }
+}
+
+document.addEventListener('keydown', e => { if(e.code==='Space'){e.preventDefault();onJump();} });
+canvas.addEventListener('click', onJump);
+canvas.addEventListener('touchstart', e => { e.preventDefault(); onJump(); }, {passive:false});
+
+// ── Game lifecycle ────────────────────────────────────────────────────────────
+function startGame() {
+  state='playing'; score=0; gameSpeed=3.2; spawnTimer=0;
+  coins=[]; obstacles=[]; particles=[]; floaties=[];
+  player.y=GROUND; player.vy=0; player.jumps=0;
+  player.invincible=0; player.lives=3; player.squish=1;
+  sndStart();
+}
+
+// ── Update ────────────────────────────────────────────────────────────────────
+function update() {
+  frame++;
+
+  // clouds always drift
+  clouds.forEach(c=>{
+    c.x -= c.spd*(state==='playing'?1:0.4);
+    if(c.x < -c.w-40) c.x=W+c.w;
+  });
+
+  if (state !== 'playing') return;
+
+  groundOffset += gameSpeed;
+
+  // speed ramp
+  if (frame%420===0) gameSpeed = Math.min(gameSpeed+0.35, 9);
+
+  // ── player physics ──
+  player.vy += 0.68;
+  player.y   = Math.min(player.y + player.vy, GROUND);
+  if (player.y >= GROUND) {
+    if (player.vy > 3) player.squish = 1.35; // land squish
+    player.y=GROUND; player.vy=0; player.jumps=0;
+  }
+
+  // squish spring
+  const ds = 1-player.squish;
+  player.squish += ds*0.18;
+  if (Math.abs(ds)<0.01) player.squish=1;
+
+  if (player.invincible>0) player.invincible--;
+  player.animT++;
+
+  // ── spawn ──
+  spawnTimer++;
+  const interval = Math.max(52, 130 - gameSpeed*8);
+  if (spawnTimer>=interval) { spawn(); spawnTimer=0; }
+
+  // ── coins ──
+  coins = coins.filter(c=>c.x>-60 && !c.done);
+  coins.forEach(c=>{
+    c.x -= gameSpeed; c.t++;
+    if (!c.done) {
+      const dx=(player.cx)-(c.x), dy=(player.y-38)-(c.y);
+      if(Math.abs(dx)<42 && Math.abs(dy)<50) {
+        c.done=true; score++;
+        burst(c.x, c.y, 10);
+        floatText(c.x, c.y-20, '+1 💰');
+        sndCoin();
+        if (score%10===0) gameSpeed=Math.min(gameSpeed+0.25, 9);
+      }
+    }
+  });
+
+  // ── obstacles ──
+  obstacles = obstacles.filter(o=>o.x>-100);
+  obstacles.forEach(o=>{
+    o.x -= gameSpeed;
+    if (player.invincible===0) {
+      // pixel-forgiving hitboxes
+      const pw=34, ph=58;
+      const px=player.cx-pw/2, py=player.y-ph;
+      const ow=28, oh=48;
+      const ox=o.x+8, oy=o.y+6;
+      if (px<ox+ow && px+pw>ox && py<oy+oh && py+ph>oy) {
+        player.invincible=100; player.lives--;
+        player.vy=-9;
+        sndHit();
+        floatText(player.cx-20, player.y-80, 'Ouch! 😵', '#FF5252');
+        if (player.lives<=0) {
+          state='gameover';
+          highScore=Math.max(highScore,score);
+          sndOver();
+        }
+      }
+    }
+  });
+
+  // ── particles ──
+  particles.forEach(p=>{ p.x+=p.vx; p.y+=p.vy; p.vy+=0.22; p.alpha-=0.024; });
+  particles = particles.filter(p=>p.alpha>0);
+
+  // ── floaties ──
+  floaties.forEach(f=>{ f.y+=f.vy; f.alpha-=0.022; });
+  floaties = floaties.filter(f=>f.alpha>0);
+}
+
+// ── Draw ──────────────────────────────────────────────────────────────────────
+function draw() {
+  ctx.clearRect(0,0,W,H);
+
+  sky();
+  drawStars();
+  clouds.forEach(c=>drawCloud(c.x, c.y, c.w));
+  ground();
+
+  if (state==='start') {
+    drawPig(W/2, GROUND, 1, 0);
+    drawStart();
+    return;
+  }
+
+  // coins behind player
+  coins.forEach(c=>{ if(!c.done) drawCoin(c.x, c.y, c.t); });
+
+  // obstacles
+  obstacles.forEach(o=>drawObstacle(o));
+
+  // player
+  drawPig(player.cx, player.y, player.squish, player.invincible);
+
+  // particles
+  particles.forEach(p=>{
+    ctx.save(); ctx.globalAlpha=p.alpha;
+    ctx.fillStyle=p.col;
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+  });
+
+  // floating text
+  floaties.forEach(f=>{
+    ctx.save(); ctx.globalAlpha=f.alpha;
+    ctx.font='bold 20px Arial'; ctx.textAlign='center'; ctx.fillStyle=f.col;
+    ctx.fillText(f.txt, f.x, f.y);
+    ctx.restore();
+  });
+
+  drawHUD();
+  if (state==='gameover') drawGameOver();
+}
+
+// ── Loop ──────────────────────────────────────────────────────────────────────
+function loop() { update(); draw(); requestAnimationFrame(loop); }
+loop();
+</script>
+</body>
+</html>
